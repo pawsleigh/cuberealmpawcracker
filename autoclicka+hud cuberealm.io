@@ -1,10 +1,11 @@
 // ==UserScript==
 // @name         CubeRealm Hold-to-Autoclick + Rainbow Key HUD
 // @namespace    https://cuberealm.io/
-// @version      2.0
+// @version      2.1
 // @description  Hold left/right mouse to auto-click at 1.5 CPS, with a rainbow WASD/Ctrl/Shift/mouse visualizer
 // @match        https://cuberealm.io/*
-// @run-at       document-idle
+// @match        https://*.cuberealm.io/*
+// @run-at       document-start
 // @grant        none
 // ==/UserScript==
 
@@ -13,20 +14,29 @@
 
   // ---------- CONFIG ----------
   const CONFIG = {
-    clicksPerSecond: 1.5, // auto-click speed while a mouse button is held
-    holdMs: 40,           // how long each synthetic click is held down
-    hudScale: 1,          // size of the visualizer
+    clicksPerSecond: 1.5,       // auto-click speed while a mouse button is held
+    holdMs: 40,                 // how long each synthetic click is held down
+    hudScale: 1,                // size of the visualizer
     hudPosition: 'bottom-left', // 'bottom-left' | 'bottom-right' | 'top-left' | 'top-right'
+    debug: true,                // shows a tiny counter under the HUD (set false once it works)
   };
   // -----------------------------
 
   const BUTTON = { left: 0, right: 2 };
   const BUTTONS_MASK = { left: 1, right: 2 };
-  const held = { left: false, right: false };
   const timers = { left: null, right: null };
+  const keyEls = {};
+  const stats = { realDown: 0, sent: 0 };
+  let debugEl = null;
+
+  function updateDebug() {
+    if (debugEl) {
+      debugEl.textContent = `${location.host} | real downs: ${stats.realDown} | auto clicks sent: ${stats.sent}`;
+    }
+  }
 
   function getTarget() {
-    return document.pointerLockElement || document.querySelector('canvas') || document.body;
+    return document.pointerLockElement || document.querySelector('canvas') || document.body || document;
   }
 
   function fire(type, side) {
@@ -37,17 +47,18 @@
     const x = r.left + r.width / 2;
     const y = r.top + r.height / 2;
     const init = {
-      bubbles: true, cancelable: true, view: window,
+      bubbles: true, cancelable: true, composed: true, view: window,
       clientX: x, clientY: y, screenX: x, screenY: y,
       button: BUTTON[side],
-      buttons: type === 'mousedown' ? BUTTONS_MASK[side] : 0,
+      buttons: type.endsWith('down') ? BUTTONS_MASK[side] : 0,
     };
-    target.dispatchEvent(new MouseEvent(type, init));
+    // pointer event first, then the classic mouse event (same order a real click uses)
     try {
       target.dispatchEvent(new PointerEvent(type.replace('mouse', 'pointer'), {
         ...init, pointerId: 1, pointerType: 'mouse', isPrimary: true,
       }));
     } catch (e) {}
+    target.dispatchEvent(new MouseEvent(type, init));
     if (type === 'mouseup' && side === 'right') {
       target.dispatchEvent(new MouseEvent('contextmenu', init));
     }
@@ -55,37 +66,55 @@
 
   function clickOnce(side) {
     fire('mousedown', side);
+    stats.sent++;
+    updateDebug();
     setTimeout(() => fire('mouseup', side), CONFIG.holdMs);
   }
 
   function startAuto(side) {
-    stopAuto(side);
-    held[side] = true;
-    const interval = 1000 / CONFIG.clicksPerSecond;
-    timers[side] = setInterval(() => clickOnce(side), interval);
-    setMouseKey(side, true);
+    if (timers[side]) return; // already running
+    timers[side] = setInterval(() => clickOnce(side), 1000 / CONFIG.clicksPerSecond);
+    setKeyOn(side, true);
   }
 
   function stopAuto(side) {
     if (timers[side]) clearInterval(timers[side]);
     timers[side] = null;
-    held[side] = false;
-    setMouseKey(side, false);
+    setKeyOn(side, false);
   }
 
   // ---------- Real mouse: holding starts autoclick ----------
-  // e.isTrusted filters out the synthetic events this script creates.
-  window.addEventListener('mousedown', (e) => {
+  // isTrusted filters out the synthetic events this script creates.
+  // Listening on both window and document, in capture phase, at document-start,
+  // so the game can't swallow the events before we see them.
+  function onDown(e) {
     if (!e.isTrusted) return;
-    if (e.button === 0) startAuto('left');
-    else if (e.button === 2) startAuto('right');
-  }, true);
-
-  window.addEventListener('mouseup', (e) => {
+    if (e.button !== 0 && e.button !== 2) return;
+    stats.realDown++;
+    updateDebug();
+    startAuto(e.button === 0 ? 'left' : 'right');
+  }
+  function onUp(e) {
     if (!e.isTrusted) return;
     if (e.button === 0) stopAuto('left');
     else if (e.button === 2) stopAuto('right');
-  }, true);
+  }
+  // Safety net: if a mouseup gets swallowed (pointer lock, menus), the next
+  // real mouse movement tells us the button is no longer held.
+  function onMove(e) {
+    if (!e.isTrusted) return;
+    if (timers.left && !(e.buttons & 1)) stopAuto('left');
+    if (timers.right && !(e.buttons & 2)) stopAuto('right');
+  }
+
+  [window, document].forEach((t) => {
+    t.addEventListener('mousedown', onDown, true);
+    t.addEventListener('pointerdown', onDown, true);
+    t.addEventListener('mouseup', onUp, true);
+    t.addEventListener('pointerup', onUp, true);
+    t.addEventListener('mousemove', onMove, true);
+    t.addEventListener('pointermove', onMove, true);
+  });
 
   function releaseAll() {
     stopAuto('left');
@@ -94,23 +123,21 @@
   }
   window.addEventListener('blur', releaseAll);
   document.addEventListener('visibilitychange', () => { if (document.hidden) releaseAll(); });
-  document.addEventListener('pointerlockchange', () => {
-    // pointer lock changes can swallow the mouseup; make sure nothing sticks
-    if (!document.pointerLockElement) releaseAll();
-  });
 
   // ---------- Rainbow HUD ----------
   const css = `
     #crk-hud {
       position: fixed; z-index: 2147483647; pointer-events: none;
-      display: flex; gap: 18px; align-items: flex-end;
       font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
       transform-origin: var(--origin);
       transform: scale(var(--scale));
       user-select: none;
     }
+    #crk-hud .row { display: flex; gap: 18px; align-items: flex-end; }
     #crk-hud .keys { display: grid; grid-template-columns: repeat(3, 46px); gap: 6px; }
     #crk-hud .mouse { display: grid; grid-template-columns: repeat(2, 56px); gap: 6px; }
+    #crk-hud .dbg { margin-top: 6px; font: 10px/1.2 monospace; color: #fff; opacity: .7;
+      background: rgba(10,10,16,.6); padding: 2px 6px; border-radius: 4px; width: max-content; }
     .crk-key {
       position: relative; height: 46px; padding: 2px; border-radius: 10px;
       background: linear-gradient(90deg, #ff3b3b, #ff9f1c, #ffe14d, #3bff6a, #2ee6ff, #4b6bff, #b44bff, #ff3bd0, #ff3b3b);
@@ -139,47 +166,64 @@
     .crk-key.on .sub { opacity: .95; height: 10px; margin-top: 2px; }
     @keyframes crk-flow { from { background-position: 0% 0; } to { background-position: 300% 0; } }
   `;
-  const style = document.createElement('style');
-  style.textContent = css;
-  document.head.appendChild(style);
 
-  const hud = document.createElement('div');
-  hud.id = 'crk-hud';
-  const pos = CONFIG.hudPosition;
-  hud.style.setProperty('--scale', CONFIG.hudScale);
-  hud.style.setProperty('--origin', pos.replace('-', ' '));
-  hud.style[pos.includes('bottom') ? 'bottom' : 'top'] = '16px';
-  hud.style[pos.includes('left') ? 'left' : 'right'] = '16px';
-
-  const keysWrap = document.createElement('div'); keysWrap.className = 'keys';
-  const mouseWrap = document.createElement('div'); mouseWrap.className = 'mouse';
-  hud.appendChild(keysWrap);
-  hud.appendChild(mouseWrap);
-
-  const keyEls = {};
-  function makeKey(id, label, parent, cls) {
-    const k = document.createElement('div');
-    k.className = 'crk-key' + (cls ? ' ' + cls : '');
-    k.innerHTML = `<div class="in"><span>${label}</span><span class="sub">AUTO</span></div>`;
-    parent.appendChild(k);
-    if (id) keyEls[id] = k;
-    return k;
-  }
-  function blank() { const b = document.createElement('div'); b.className = 'crk-key blank'; keysWrap.appendChild(b); }
-
-  blank(); makeKey('KeyW', 'W', keysWrap); blank();
-  makeKey('KeyA', 'A', keysWrap); makeKey('KeyS', 'S', keysWrap); makeKey('KeyD', 'D', keysWrap);
-  makeKey('Ctrl', 'Ctrl', keysWrap);
-  makeKey('Shift', 'Shift', keysWrap, 'wide');
-  makeKey('left', 'L Click', mouseWrap, 'mouse-key');
-  makeKey('right', 'R Click', mouseWrap, 'mouse-key');
-
-  document.body.appendChild(hud);
-
-  function setMouseKey(side, on) {
-    const el = keyEls[side];
+  function setKeyOn(id, on) {
+    const el = keyEls[id];
     if (el) el.classList.toggle('on', on);
   }
+
+  function buildHud() {
+    if (document.getElementById('crk-hud')) return;
+    const style = document.createElement('style');
+    style.textContent = css;
+    (document.head || document.documentElement).appendChild(style);
+
+    const hud = document.createElement('div');
+    hud.id = 'crk-hud';
+    const pos = CONFIG.hudPosition;
+    hud.style.setProperty('--scale', CONFIG.hudScale);
+    hud.style.setProperty('--origin', pos.replace('-', ' '));
+    hud.style[pos.includes('bottom') ? 'bottom' : 'top'] = '16px';
+    hud.style[pos.includes('left') ? 'left' : 'right'] = '16px';
+
+    const row = document.createElement('div'); row.className = 'row';
+    const keysWrap = document.createElement('div'); keysWrap.className = 'keys';
+    const mouseWrap = document.createElement('div'); mouseWrap.className = 'mouse';
+    row.appendChild(keysWrap); row.appendChild(mouseWrap);
+    hud.appendChild(row);
+
+    function makeKey(id, label, parent, cls) {
+      const k = document.createElement('div');
+      k.className = 'crk-key' + (cls ? ' ' + cls : '');
+      k.innerHTML = `<div class="in"><span>${label}</span><span class="sub">AUTO</span></div>`;
+      parent.appendChild(k);
+      if (id) keyEls[id] = k;
+    }
+    function blank() {
+      const b = document.createElement('div');
+      b.className = 'crk-key blank';
+      keysWrap.appendChild(b);
+    }
+
+    blank(); makeKey('KeyW', 'W', keysWrap); blank();
+    makeKey('KeyA', 'A', keysWrap); makeKey('KeyS', 'S', keysWrap); makeKey('KeyD', 'D', keysWrap);
+    makeKey('Ctrl', 'Ctrl', keysWrap);
+    makeKey('Shift', 'Shift', keysWrap, 'wide');
+    makeKey('left', 'L Click', mouseWrap, 'mouse-key');
+    makeKey('right', 'R Click', mouseWrap, 'mouse-key');
+
+    if (CONFIG.debug) {
+      debugEl = document.createElement('div');
+      debugEl.className = 'dbg';
+      hud.appendChild(debugEl);
+      updateDebug();
+    }
+
+    document.body.appendChild(hud);
+  }
+
+  if (document.body) buildHud();
+  else document.addEventListener('DOMContentLoaded', buildHud);
 
   const CODE_TO_KEY = {
     KeyW: 'KeyW', KeyA: 'KeyA', KeyS: 'KeyS', KeyD: 'KeyD',
@@ -188,10 +232,10 @@
   };
   window.addEventListener('keydown', (e) => {
     const id = CODE_TO_KEY[e.code];
-    if (id) keyEls[id].classList.add('on');
+    if (id) setKeyOn(id, true);
   }, true);
   window.addEventListener('keyup', (e) => {
     const id = CODE_TO_KEY[e.code];
-    if (id) keyEls[id].classList.remove('on');
+    if (id) setKeyOn(id, false);
   }, true);
 })();
