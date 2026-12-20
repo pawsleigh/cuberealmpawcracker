@@ -14,8 +14,8 @@
 
   // ---------- CONFIG ----------
   const CONFIG = {
-    clicksPerSecond: 1.5,       // auto-click speed while a mouse button is held
-    holdMs: 40,                 // how long each synthetic click is held down
+    clicksPerSecond: 0.2,       // auto-click speed while a mouse button is held
+    holdMs: 15,                 // how long each synthetic click is held down
     hudScale: 1,                // size of the visualizer
     hudPosition: 'bottom-left', // 'bottom-left' | 'bottom-right' | 'top-left' | 'top-right'
     debug: true,                // shows a tiny counter under the HUD (set false once it works)
