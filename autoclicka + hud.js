@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         CubeRealm Hold-to-Autoclick + Rainbow Key HUD
 // @namespace    https://cuberealm.io/
-// @version      3.1
+// @version      3.2
 // @description  Press P to arm, then hold left/right mouse to auto-click. Rainbow key visualizer.
 // @match        https://cuberealm.io/*
 // @match        https://*.cuberealm.io/*
@@ -15,9 +15,6 @@
   // ---------- CONFIG ----------
   const CONFIG = {
     toggleKey: 'KeyP',
-    cps: { left: 1.5, right: 1.5 }, // clicks per second for each button
-    holdMs: 60,                     // how long each click stays pressed
-    gapMs: 40,                      // release time before each new press
     hudScale: 1,
     hudPosition: 'bottom-left',     // bottom-left | bottom-right | top-left | top-right
   };
@@ -55,39 +52,33 @@
   }
 
   // ---------- Autoclick loop ----------
-  // Each cycle: release -> short gap -> press -> hold -> release -> wait.
-  // The first release matters because the game still thinks you're holding.
+  // No timer cooldown: press on one frame, release on the next. That is the
+  // fastest rate at which a game can still see every click as separate.
   function startLoop(side) {
     if (!armed || !held[side] || loops[side]) return;
-    const loop = { timer: null };
+    const loop = { frame: null };
     loops[side] = loop;
-    const period = 1000 / CONFIG.cps[side];
-    const later = (ms, fn) => {
-      loop.timer = setTimeout(() => { if (loops[side] === loop) fn(); }, ms);
-    };
+    let down = true; // your real press is still "down", so release it first
 
-    function cycle() {
-      fire('up', side);
-      later(CONFIG.gapMs, () => {
-        fire('down', side);
+    function step() {
+      if (loops[side] !== loop) return;
+      down = !down;
+      fire(down ? 'down' : 'up', side);
+      if (down) {
         sent[side]++;
         paintStatus();
-        later(CONFIG.holdMs, () => {
-          fire('up', side);
-          later(Math.max(10, period - CONFIG.gapMs - CONFIG.holdMs), cycle);
-        });
-      });
+      }
+      loop.frame = requestAnimationFrame(step);
     }
 
-    // Your real press counts as the first click.
-    later(Math.max(10, period - CONFIG.gapMs), cycle);
+    loop.frame = requestAnimationFrame(step);
     paintMouse(side);
   }
 
   function stopLoop(side) {
     const loop = loops[side];
     if (!loop) return;
-    clearTimeout(loop.timer);
+    cancelAnimationFrame(loop.frame);
     loops[side] = null;
     fire('up', side); // never leave a fake button stuck down
     paintMouse(side);
@@ -211,7 +202,7 @@
     el.classList.toggle('on', held[side]);
     el.classList.toggle('auto', !!loops[side]);
     el.querySelector('small').textContent =
-      loops[side] ? `${CONFIG.cps[side]} CPS` : side === 'left' ? 'LEFT' : 'RIGHT';
+      loops[side] ? 'MAX' : side === 'left' ? 'LEFT' : 'RIGHT';
   }
 
   function paintStatus() {
