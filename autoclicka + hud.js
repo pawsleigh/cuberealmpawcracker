@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         CubeRealm Hold-to-Autoclick + Rainbow Key HUD
 // @namespace    https://cuberealm.io/
-// @version      3.0
+// @version      3.1
 // @description  Press P to arm, then hold left/right mouse to auto-click. Rainbow key visualizer.
 // @match        https://cuberealm.io/*
 // @match        https://*.cuberealm.io/*
@@ -33,6 +33,7 @@
   const loops = { left: null, right: null };    // running autoclick loops
   const keyEls = {};
   let hud = null;
+  const sent = { left: 0, right: 0 };           // simulated clicks so far
 
   // ---------- Synthetic input ----------
   function fire(type, side) {
@@ -69,6 +70,8 @@
       fire('up', side);
       later(CONFIG.gapMs, () => {
         fire('down', side);
+        sent[side]++;
+        paintStatus();
         later(CONFIG.holdMs, () => {
           fire('up', side);
           later(Math.max(10, period - CONFIG.gapMs - CONFIG.holdMs), cycle);
@@ -216,7 +219,7 @@
     if (!el) return;
     el.classList.toggle('armed', armed);
     el.querySelector('span').textContent =
-      `AUTO ${armed ? 'ON' : 'OFF'} · ${CONFIG.toggleKey.replace('Key', '')}`;
+      `AUTO ${armed ? 'ON' : 'OFF'} · L ${sent.left} · R ${sent.right}`;
   }
 
   function buildHud() {
