@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         CubeRealm Hold-to-Autoclick + Rainbow Key HUD
 // @namespace    https://cuberealm.io/
-// @version      2.1
-// @description  Hold left/right mouse to auto-click at 1.5 CPS, with a rainbow WASD/Ctrl/Shift/mouse visualizer
+// @version      3.0
+// @description  Press P to arm, then hold left/right mouse to auto-click. Rainbow key visualizer.
 // @match        https://cuberealm.io/*
 // @match        https://*.cuberealm.io/*
 // @run-at       document-start
@@ -14,228 +14,255 @@
 
   // ---------- CONFIG ----------
   const CONFIG = {
-    clicksPerSecond: 0.2,       // auto-click speed while a mouse button is held
-    holdMs: 15,                 // how long each synthetic click is held down
-    hudScale: 1,                // size of the visualizer
-    hudPosition: 'bottom-left', // 'bottom-left' | 'bottom-right' | 'top-left' | 'top-right'
-    debug: true,                // shows a tiny counter under the HUD (set false once it works)
+    toggleKey: 'KeyP',
+    cps: { left: 1.5, right: 1.5 }, // clicks per second for each button
+    holdMs: 60,                     // how long each click stays pressed
+    gapMs: 40,                      // release time before each new press
+    hudScale: 1,
+    hudPosition: 'bottom-left',     // bottom-left | bottom-right | top-left | top-right
   };
-  // -----------------------------
+  // ----------------------------
 
-  const BUTTON = { left: 0, right: 2 };
-  const BUTTONS_MASK = { left: 1, right: 2 };
-  const timers = { left: null, right: null };
+  const SIDES = {
+    left:  { button: 0, mask: 1 },
+    right: { button: 2, mask: 2 },
+  };
+
+  let armed = false;
+  const held = { left: false, right: false };   // what your real mouse is doing
+  const loops = { left: null, right: null };    // running autoclick loops
   const keyEls = {};
-  const stats = { realDown: 0, sent: 0 };
-  let debugEl = null;
+  let hud = null;
 
-  function updateDebug() {
-    if (debugEl) {
-      debugEl.textContent = `${location.host} | real downs: ${stats.realDown} | auto clicks sent: ${stats.sent}`;
-    }
-  }
-
-  function getTarget() {
-    return document.pointerLockElement || document.querySelector('canvas') || document.body || document;
-  }
-
+  // ---------- Synthetic input ----------
   function fire(type, side) {
-    const target = getTarget();
-    const r = target.getBoundingClientRect
-      ? target.getBoundingClientRect()
-      : { left: 0, top: 0, width: innerWidth, height: innerHeight };
+    const target = document.pointerLockElement || document.querySelector('canvas') || document.body;
+    if (!target) return;
+    const r = target.getBoundingClientRect();
     const x = r.left + r.width / 2;
     const y = r.top + r.height / 2;
     const init = {
       bubbles: true, cancelable: true, composed: true, view: window,
-      clientX: x, clientY: y, screenX: x, screenY: y,
-      button: BUTTON[side],
-      buttons: type.endsWith('down') ? BUTTONS_MASK[side] : 0,
+      clientX: x, clientY: y,
+      button: SIDES[side].button,
+      buttons: type === 'down' ? SIDES[side].mask : 0,
     };
-    // pointer event first, then the classic mouse event (same order a real click uses)
-    try {
-      target.dispatchEvent(new PointerEvent(type.replace('mouse', 'pointer'), {
-        ...init, pointerId: 1, pointerType: 'mouse', isPrimary: true,
-      }));
-    } catch (e) {}
-    target.dispatchEvent(new MouseEvent(type, init));
-    if (type === 'mouseup' && side === 'right') {
-      target.dispatchEvent(new MouseEvent('contextmenu', init));
+    target.dispatchEvent(new PointerEvent('pointer' + type, {
+      ...init, pointerId: 1, pointerType: 'mouse', isPrimary: true,
+    }));
+    target.dispatchEvent(new MouseEvent('mouse' + type, init));
+  }
+
+  // ---------- Autoclick loop ----------
+  // Each cycle: release -> short gap -> press -> hold -> release -> wait.
+  // The first release matters because the game still thinks you're holding.
+  function startLoop(side) {
+    if (!armed || !held[side] || loops[side]) return;
+    const loop = { timer: null };
+    loops[side] = loop;
+    const period = 1000 / CONFIG.cps[side];
+    const later = (ms, fn) => {
+      loop.timer = setTimeout(() => { if (loops[side] === loop) fn(); }, ms);
+    };
+
+    function cycle() {
+      fire('up', side);
+      later(CONFIG.gapMs, () => {
+        fire('down', side);
+        later(CONFIG.holdMs, () => {
+          fire('up', side);
+          later(Math.max(10, period - CONFIG.gapMs - CONFIG.holdMs), cycle);
+        });
+      });
     }
+
+    // Your real press counts as the first click.
+    later(Math.max(10, period - CONFIG.gapMs), cycle);
+    paintMouse(side);
   }
 
-  function clickOnce(side) {
-    fire('mousedown', side);
-    stats.sent++;
-    updateDebug();
-    setTimeout(() => fire('mouseup', side), CONFIG.holdMs);
+  function stopLoop(side) {
+    const loop = loops[side];
+    if (!loop) return;
+    clearTimeout(loop.timer);
+    loops[side] = null;
+    fire('up', side); // never leave a fake button stuck down
+    paintMouse(side);
   }
 
-  function startAuto(side) {
-    if (timers[side]) return; // already running
-    timers[side] = setInterval(() => clickOnce(side), 1000 / CONFIG.clicksPerSecond);
-    setKeyOn(side, true);
+  function press(side) {
+    held[side] = true;
+    paintMouse(side);
+    startLoop(side);
   }
 
-  function stopAuto(side) {
-    if (timers[side]) clearInterval(timers[side]);
-    timers[side] = null;
-    setKeyOn(side, false);
+  function release(side) {
+    held[side] = false;
+    stopLoop(side);
+    paintMouse(side);
   }
 
-  // ---------- Real mouse: holding starts autoclick ----------
-  // isTrusted filters out the synthetic events this script creates.
-  // Listening on both window and document, in capture phase, at document-start,
-  // so the game can't swallow the events before we see them.
+  function setArmed(on) {
+    armed = on;
+    ['left', 'right'].forEach((side) => (on ? startLoop(side) : stopLoop(side)));
+    paintStatus();
+  }
+
+  // ---------- Real mouse ----------
+  const sideOf = (button) => (button === 0 ? 'left' : button === 2 ? 'right' : null);
+
   function onDown(e) {
-    if (!e.isTrusted) return;
-    if (e.button !== 0 && e.button !== 2) return;
-    stats.realDown++;
-    updateDebug();
-    startAuto(e.button === 0 ? 'left' : 'right');
+    const side = sideOf(e.button);
+    if (e.isTrusted && side && !held[side]) press(side);
   }
   function onUp(e) {
-    if (!e.isTrusted) return;
-    if (e.button === 0) stopAuto('left');
-    else if (e.button === 2) stopAuto('right');
+    const side = sideOf(e.button);
+    if (e.isTrusted && side) release(side);
   }
-  // Safety net: if a mouseup gets swallowed (pointer lock, menus), the next
-  // real mouse movement tells us the button is no longer held.
+  // Catches releases the game swallowed (menus, pointer lock changes).
   function onMove(e) {
     if (!e.isTrusted) return;
-    if (timers.left && !(e.buttons & 1)) stopAuto('left');
-    if (timers.right && !(e.buttons & 2)) stopAuto('right');
+    if (held.left && !(e.buttons & 1)) release('left');
+    if (held.right && !(e.buttons & 2)) release('right');
   }
 
-  [window, document].forEach((t) => {
-    t.addEventListener('mousedown', onDown, true);
-    t.addEventListener('pointerdown', onDown, true);
-    t.addEventListener('mouseup', onUp, true);
-    t.addEventListener('pointerup', onUp, true);
-    t.addEventListener('mousemove', onMove, true);
-    t.addEventListener('pointermove', onMove, true);
-  });
+  ['mousedown', 'pointerdown'].forEach((t) => window.addEventListener(t, onDown, true));
+  ['mouseup', 'pointerup'].forEach((t) => window.addEventListener(t, onUp, true));
+  ['mousemove', 'pointermove'].forEach((t) => window.addEventListener(t, onMove, true));
+
+  // ---------- Keyboard ----------
+  const CODE_TO_KEY = {
+    KeyW: 'W', KeyA: 'A', KeyS: 'S', KeyD: 'D',
+    ControlLeft: 'Ctrl', ControlRight: 'Ctrl',
+    ShiftLeft: 'Shift', ShiftRight: 'Shift',
+  };
+
+  const isTyping = (el) =>
+    el && (el.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName));
+
+  window.addEventListener('keydown', (e) => {
+    const id = CODE_TO_KEY[e.code];
+    if (id) light(id, true);
+    if (e.code === CONFIG.toggleKey && !e.repeat && !e.altKey && !e.metaKey && !isTyping(e.target)) {
+      if (e.ctrlKey) e.preventDefault(); // Ctrl-sprinting + P shouldn't print
+      setArmed(!armed);
+    }
+  }, true);
+
+  window.addEventListener('keyup', (e) => {
+    const id = CODE_TO_KEY[e.code];
+    if (id) light(id, false);
+  }, true);
 
   function releaseAll() {
-    stopAuto('left');
-    stopAuto('right');
-    Object.keys(keyEls).forEach((k) => keyEls[k].classList.remove('on'));
+    release('left');
+    release('right');
+    Object.values(CODE_TO_KEY).forEach((id) => light(id, false));
   }
   window.addEventListener('blur', releaseAll);
   document.addEventListener('visibilitychange', () => { if (document.hidden) releaseAll(); });
 
-  // ---------- Rainbow HUD ----------
-  const css = `
+  // ---------- HUD ----------
+  const CSS = `
     #crk-hud {
-      position: fixed; z-index: 2147483647; pointer-events: none;
-      font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
-      transform-origin: var(--origin);
-      transform: scale(var(--scale));
-      user-select: none;
+      position: fixed; z-index: 2147483647; pointer-events: none; user-select: none;
+      display: grid; grid-template-columns: repeat(6, 22px); grid-auto-rows: 44px; gap: 6px;
+      font: 700 13px/1 system-ui, "Segoe UI", sans-serif; color: #fff;
     }
-    #crk-hud .row { display: flex; gap: 18px; align-items: flex-end; }
-    #crk-hud .keys { display: grid; grid-template-columns: repeat(3, 46px); gap: 6px; }
-    #crk-hud .mouse { display: grid; grid-template-columns: repeat(2, 56px); gap: 6px; }
-    #crk-hud .dbg { margin-top: 6px; font: 10px/1.2 monospace; color: #fff; opacity: .7;
-      background: rgba(10,10,16,.6); padding: 2px 6px; border-radius: 4px; width: max-content; }
     .crk-key {
-      position: relative; height: 46px; padding: 2px; border-radius: 10px;
-      background: linear-gradient(90deg, #ff3b3b, #ff9f1c, #ffe14d, #3bff6a, #2ee6ff, #4b6bff, #b44bff, #ff3bd0, #ff3b3b);
-      background-size: 300% 100%;
-      animation: crk-flow 4s linear infinite;
-      opacity: .45;
-      transition: opacity .12s ease, transform .12s ease, filter .12s ease;
+      position: relative; isolation: isolate;
+      display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 3px;
+      border-radius: 9px; transition: transform .08s ease;
+      text-shadow: 0 1px 3px rgba(0,0,0,.8);
     }
-    .crk-key .in {
-      width: 100%; height: 100%; border-radius: 8px;
-      display: flex; flex-direction: column; align-items: center; justify-content: center;
-      background: rgba(10, 10, 16, .82);
-      color: #fff; font-weight: 700; font-size: 14px; letter-spacing: .5px;
-      transition: background .12s ease;
+    .crk-key::before, .crk-key::after { content: ""; position: absolute; z-index: -1; transition: .12s ease; }
+    /* rainbow edge: each column is offset so the colour sweeps across the board */
+    .crk-key::before {
+      inset: 0; border-radius: 9px;
+      background: linear-gradient(120deg, hsl(var(--h) 100% 62%), hsl(calc(var(--h) + 60) 100% 62%));
+      animation: crk-hue 4s linear infinite;
     }
-    .crk-key .sub { font-size: 8px; font-weight: 600; letter-spacing: 1.5px; opacity: 0; height: 0; transition: opacity .12s ease; }
-    .crk-key.mouse-key { height: 56px; }
-    .crk-key.wide { grid-column: span 2; }
-    .crk-key.blank { visibility: hidden; }
-    .crk-key.on {
-      opacity: 1; transform: translateY(2px) scale(.97);
-      filter: drop-shadow(0 0 8px rgba(255, 255, 255, .35));
-      animation: crk-flow 1.6s linear infinite;
+    .crk-key::after { inset: 1.5px; border-radius: 7.5px; background: rgba(12,13,20,.88); }
+    .crk-key.on { transform: scale(.94); }
+    .crk-key.on::before { box-shadow: 0 0 14px hsl(var(--h) 100% 62%); }
+    .crk-key.on::after { background: rgba(12,13,20,.28); }
+    .crk-key small { font-size: 9px; letter-spacing: 1px; opacity: .65; }
+    .crk-key.auto small { opacity: 1; }
+    #crk-status {
+      grid-column: 1 / -1; height: 24px; border-radius: 7px; align-self: start;
+      display: flex; align-items: center; justify-content: center; gap: 7px;
+      background: rgba(12,13,20,.88); font-size: 10px; letter-spacing: 1.5px;
     }
-    .crk-key.on .in { background: rgba(10, 10, 16, .25); text-shadow: 0 0 6px rgba(0,0,0,.6); }
-    .crk-key.on .sub { opacity: .95; height: 10px; margin-top: 2px; }
-    @keyframes crk-flow { from { background-position: 0% 0; } to { background-position: 300% 0; } }
+    #crk-status i { width: 7px; height: 7px; border-radius: 50%; background: #666b7a; }
+    #crk-status.armed i { background: #3dff8b; box-shadow: 0 0 8px #3dff8b; }
+    @keyframes crk-hue { to { filter: hue-rotate(360deg); } }
   `;
 
-  function setKeyOn(id, on) {
-    const el = keyEls[id];
-    if (el) el.classList.toggle('on', on);
+  function light(id, on) {
+    if (keyEls[id]) keyEls[id].classList.toggle('on', on);
+  }
+
+  function paintMouse(side) {
+    const el = keyEls[side];
+    if (!el) return;
+    el.classList.toggle('on', held[side]);
+    el.classList.toggle('auto', !!loops[side]);
+    el.querySelector('small').textContent =
+      loops[side] ? `${CONFIG.cps[side]} CPS` : side === 'left' ? 'LEFT' : 'RIGHT';
+  }
+
+  function paintStatus() {
+    const el = hud && hud.querySelector('#crk-status');
+    if (!el) return;
+    el.classList.toggle('armed', armed);
+    el.querySelector('span').textContent =
+      `AUTO ${armed ? 'ON' : 'OFF'} · ${CONFIG.toggleKey.replace('Key', '')}`;
   }
 
   function buildHud() {
     if (document.getElementById('crk-hud')) return;
+
     const style = document.createElement('style');
-    style.textContent = css;
+    style.textContent = CSS;
     (document.head || document.documentElement).appendChild(style);
 
-    const hud = document.createElement('div');
+    hud = document.createElement('div');
     hud.id = 'crk-hud';
-    const pos = CONFIG.hudPosition;
-    hud.style.setProperty('--scale', CONFIG.hudScale);
-    hud.style.setProperty('--origin', pos.replace('-', ' '));
-    hud.style[pos.includes('bottom') ? 'bottom' : 'top'] = '16px';
-    hud.style[pos.includes('left') ? 'left' : 'right'] = '16px';
+    const [v, h] = CONFIG.hudPosition.split('-');
+    hud.style[v] = '16px';
+    hud.style[h] = '16px';
+    hud.style.transformOrigin = `${v} ${h}`;
+    hud.style.transform = `scale(${CONFIG.hudScale})`;
 
-    const row = document.createElement('div'); row.className = 'row';
-    const keysWrap = document.createElement('div'); keysWrap.className = 'keys';
-    const mouseWrap = document.createElement('div'); mouseWrap.className = 'mouse';
-    row.appendChild(keysWrap); row.appendChild(mouseWrap);
-    hud.appendChild(row);
-
-    function makeKey(id, label, parent, cls) {
+    // id, label, row, start column, column span, hue, subtitle
+    [
+      ['W', 'W', 1, 3, 2, 90],
+      ['A', 'A', 2, 1, 2, 0],
+      ['S', 'S', 2, 3, 2, 90],
+      ['D', 'D', 2, 5, 2, 180],
+      ['Shift', 'SHIFT', 3, 1, 3, 30],
+      ['Ctrl', 'CTRL', 3, 4, 3, 150],
+      ['left', 'LMB', 4, 1, 3, 30, 'LEFT'],
+      ['right', 'RMB', 4, 4, 3, 150, 'RIGHT'],
+    ].forEach(([id, label, row, col, span, hue, sub]) => {
       const k = document.createElement('div');
-      k.className = 'crk-key' + (cls ? ' ' + cls : '');
-      k.innerHTML = `<div class="in"><span>${label}</span><span class="sub">AUTO</span></div>`;
-      parent.appendChild(k);
-      if (id) keyEls[id] = k;
-    }
-    function blank() {
-      const b = document.createElement('div');
-      b.className = 'crk-key blank';
-      keysWrap.appendChild(b);
-    }
+      k.className = 'crk-key';
+      k.style.gridArea = `${row} / ${col} / auto / span ${span}`;
+      k.style.setProperty('--h', hue);
+      k.innerHTML = `<span>${label}</span>` + (sub ? `<small>${sub}</small>` : '');
+      hud.appendChild(k);
+      keyEls[id] = k;
+    });
 
-    blank(); makeKey('KeyW', 'W', keysWrap); blank();
-    makeKey('KeyA', 'A', keysWrap); makeKey('KeyS', 'S', keysWrap); makeKey('KeyD', 'D', keysWrap);
-    makeKey('Ctrl', 'Ctrl', keysWrap);
-    makeKey('Shift', 'Shift', keysWrap, 'wide');
-    makeKey('left', 'L Click', mouseWrap, 'mouse-key');
-    makeKey('right', 'R Click', mouseWrap, 'mouse-key');
-
-    if (CONFIG.debug) {
-      debugEl = document.createElement('div');
-      debugEl.className = 'dbg';
-      hud.appendChild(debugEl);
-      updateDebug();
-    }
+    const status = document.createElement('div');
+    status.id = 'crk-status';
+    status.innerHTML = '<i></i><span></span>';
+    hud.appendChild(status);
 
     document.body.appendChild(hud);
+    paintStatus();
   }
 
   if (document.body) buildHud();
   else document.addEventListener('DOMContentLoaded', buildHud);
-
-  const CODE_TO_KEY = {
-    KeyW: 'KeyW', KeyA: 'KeyA', KeyS: 'KeyS', KeyD: 'KeyD',
-    ControlLeft: 'Ctrl', ControlRight: 'Ctrl',
-    ShiftLeft: 'Shift', ShiftRight: 'Shift',
-  };
-  window.addEventListener('keydown', (e) => {
-    const id = CODE_TO_KEY[e.code];
-    if (id) setKeyOn(id, true);
-  }, true);
-  window.addEventListener('keyup', (e) => {
-    const id = CODE_TO_KEY[e.code];
-    if (id) setKeyOn(id, false);
-  }, true);
 })();
